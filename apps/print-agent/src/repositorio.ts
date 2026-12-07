@@ -6,10 +6,11 @@ export interface PedidoParaImprimir {
   id: string;
   reimpressaoSolicitadaEm: string | null;
   jaImpresso: boolean;
+  status: string;
   cupom: PedidoParaCupom;
 }
 
-const CAMPOS = `id, numero, created_at, canal, cliente_nome, cliente_telefone, tipo_entrega, endereco_texto,
+const CAMPOS = `id, numero, status, created_at, canal, cliente_nome, cliente_telefone, tipo_entrega, endereco_texto,
   forma_pagamento, troco_para, subtotal, taxa_entrega, valor_total, observacoes, impresso_em,
   reimpressao_solicitada_em, itens:itens_pedido(quantidade, descricao, observacoes, subtotal, created_at)`;
 
@@ -35,6 +36,7 @@ export async function buscarFilaDeImpressao(db: Db): Promise<PedidoParaImprimir[
     id: p.id,
     reimpressaoSolicitadaEm: p.reimpressao_solicitada_em,
     jaImpresso: p.impresso_em !== null,
+    status: p.status,
     cupom: {
       numero: p.numero,
       criadoEm: new Date(p.created_at),

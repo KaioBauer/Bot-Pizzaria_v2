@@ -74,6 +74,14 @@ export function criarAgenteImpressao(opcoes: OpcoesAgenteImpressao) {
 
       const reimpressao = pedido.jaImpresso && pedido.reimpressaoSolicitadaEm !== null;
       const log = logger.child({ pedido: pedido.cupom.numero, pedidoId: pedido.id, reimpressao });
+      // Pedido já concluído que nunca saiu no papel (impressora ficou fora): o cupom
+      // não serve mais para nada — sai da fila sem imprimir. Reimpressão pedida imprime.
+      if (pedido.status === "concluido" && pedido.reimpressaoSolicitadaEm === null) {
+        log.warn("Pedido já concluído e nunca impresso: tirado da fila sem imprimir");
+        falhas.delete(pedido.id);
+        await marcar(pedido.id, null);
+        continue;
+      }
       // Com mais de um agente ligado, só quem reivindicar imprime.
       if (!(await reivindicarImpressao(db, pedido.id, idAgente))) {
         log.debug("Outro agente está imprimindo este pedido");

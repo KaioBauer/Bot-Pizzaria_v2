@@ -19,10 +19,12 @@ const executar = promisify(execFile);
  * quando ela liga (com o pedido já marcado como impresso). Por isso o script
  * espera o trabalho SAIR da fila do Windows; se não sair no prazo, cancela o
  * trabalho e falha — o pedido continua na fila do painel e é reenviado depois.
+ * Antes de enviar, se ainda houver cupom do agente na fila do Windows (remoção
+ * que falhou), tenta tirá-lo e, se não sair, não envia outro: nunca acumula.
  */
 
 const SCRIPT = String.raw`
-param([string]$Impressora, [string]$Arquivo, [string]$Documento, [int]$Espera = 15)
+param([string]$Impressora, [string]$Arquivo, [string]$Documento, [string]$Prefixo, [int]$Espera = 15)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -65,16 +67,53 @@ public static class SpoolerRaw {
   }
 }
 '@
+function Get-CuponsDoAgente {
+  @(Get-PrintJob -PrinterName $Impressora -ErrorAction SilentlyContinue | Where-Object { $_.DocumentName -like "$Prefixo*" })
+}
+# Tira os trabalhos e espera sumirem da fila (o spooler pode levar alguns segundos).
+function Remove-Cupons($trabalhos) {
+  foreach ($t in $trabalhos) {
+    try { Remove-PrintJob -PrinterName $Impressora -ID $t.Id -ErrorAction Stop } catch { }
+  }
+  $ids = @($trabalhos | ForEach-Object { $_.Id })
+  $limiteRemocao = (Get-Date).AddSeconds(8)
+  do {
+    $restantes = @(Get-PrintJob -PrinterName $Impressora -ErrorAction SilentlyContinue | Where-Object { $ids -contains $_.Id })
+    if ($restantes.Count -eq 0) { return 0 }
+    Start-Sleep -Milliseconds 500
+  } while ((Get-Date) -lt $limiteRemocao)
+  return $restantes.Count
+}
+
+# Cupom de tentativa anterior ainda na fila do Windows (remoção falhou ou o processo
+# foi interrompido): NÃO manda outro — senão eles se acumulam e saem todos juntos
+# quando a impressora volta.
+$presos = Get-CuponsDoAgente
+if ($presos.Count -gt 0) {
+  $restam = Remove-Cupons $presos
+  if ($restam -gt 0) {
+    [Console]::Error.WriteLine("Ha $restam cupom(ns) preso(s) na fila do Windows que nao consegui tirar; nada foi enviado. Limpe a fila da impressora no Windows.")
+    exit 3
+  }
+}
+
 $trabalho = [SpoolerRaw]::Enviar($Impressora, [System.IO.File]::ReadAllBytes($Arquivo), $Documento)
 $limite = (Get-Date).AddSeconds($Espera)
 while ((Get-Date) -lt $limite) {
   if (-not (Get-PrintJob -PrinterName $Impressora -ID $trabalho -ErrorAction SilentlyContinue)) { 'impresso'; exit 0 }
   Start-Sleep -Milliseconds 500
 }
-Remove-PrintJob -PrinterName $Impressora -ID $trabalho -ErrorAction SilentlyContinue
-[Console]::Error.WriteLine("A impressora nao imprimiu em $Espera s (desligada, sem papel ou tampa aberta). O cupom foi tirado da fila do Windows; o pedido continua na fila do painel.")
+$restam = Remove-Cupons @(Get-PrintJob -PrinterName $Impressora -ID $trabalho -ErrorAction SilentlyContinue)
+if ($restam -gt 0) {
+  [Console]::Error.WriteLine("A impressora nao imprimiu em $Espera s e o cupom NAO saiu da fila do Windows (novos cupons ficam retidos ate ele sair).")
+} else {
+  [Console]::Error.WriteLine("A impressora nao imprimiu em $Espera s (desligada, sem papel ou tampa aberta). O cupom foi tirado da fila do Windows; o pedido continua na fila do painel.")
+}
 exit 2
 `;
+
+/** Nome dos documentos do agente na fila do Windows (só esses são limpos). */
+export const PREFIXO_DOCUMENTO = "Vianna ";
 
 const SCRIPT_STATUS = String.raw`
 param([string]$Impressora)
@@ -102,11 +141,16 @@ export class SpoolerWindows {
     }
   }
 
-  private powershell(script: string, args: string[]) {
+  /**
+   * O prazo tem que cobrir o script inteiro: compilar o Add-Type (vários segundos
+   * num PC lento) + 15 s esperando a impressora + a remoção. Com 30 s o processo
+   * era morto antes de tirar o cupom da fila do Windows, e os cupons se acumulavam.
+   */
+  private powershell(script: string, args: string[], timeout = 30_000) {
     return executar(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(this.pasta, script), ...args],
-      { timeout: 30_000, windowsHide: true }
+      { timeout, windowsHide: true }
     );
   }
 
@@ -137,8 +181,10 @@ export class SpoolerWindows {
         "-Arquivo",
         arquivo,
         "-Documento",
-        opcoes.docname ?? "Pedido",
-      ]);
+        PREFIXO_DOCUMENTO + (opcoes.docname ?? "Pedido"),
+        "-Prefixo",
+        PREFIXO_DOCUMENTO,
+      ], 120_000);
       return "ok";
     } catch (erro) {
       const detalhe = (erro as { stderr?: string }).stderr?.trim();
